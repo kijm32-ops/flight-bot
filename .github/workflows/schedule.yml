@@ -12,6 +12,15 @@ on:
         description: '심층 검색 강제 실행 (토요일이 아니어도 deep 프로필 포함)'
         type: boolean
         default: false
+      daily_once:
+        description: '하루 한 번 실행으로 취급 (오늘 이미 성공했으면 건너뜀). 외부 스케줄러용'
+        type: boolean
+        default: false
+
+# 외부 스케줄러가 시작한 실행과 늦게 도착한 GitHub 예약 실행이 겹치지 않게 한다.
+concurrency:
+  group: ptis-daily
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -21,17 +30,39 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     environment:
       name: github-pages
     outputs:
       configured: ${{ steps.setup-check.outputs.configured }}
     steps:
+      # GitHub 예약 실행은 몇 시간씩 늦게 시작한다. 외부 스케줄러가 먼저 실행해
+      # 오늘(KST) 이미 성공했다면, 늦게 온 예약 실행은 메일·카카오를 다시 보내지 않는다.
+      # 수동 실행(daily_once 미지정)은 항상 실행한다.
+      - name: 오늘 실행 여부 확인
+        id: daily
+        if: github.event_name == 'schedule' || inputs.daily_once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TZ: Asia/Seoul
+        run: |
+          midnight=$(date -u -d "@$(date -d 'today 00:00' +%s)" +%Y-%m-%dT%H:%M:%SZ)
+          done=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/schedule.yml/runs" \
+            -f branch=main -f status=success -f created=">=$midnight" -F per_page=1 --jq '.total_count')
+          if (( done > 0 )); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "오늘(KST) PTIS가 이미 실행되어 건너뜁니다." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: PTIS 설정 확인
         id: setup-check
         env:
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          ALREADY_DONE: ${{ steps.daily.outputs.skip }}
         run: |
-          if [ -z "$SERPAPI_KEY" ]; then
+          if [ "$ALREADY_DONE" = "true" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$SERPAPI_KEY" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "PTIS is not configured yet: SERPAPI_KEY is missing, so the bot run is skipped."
           else
